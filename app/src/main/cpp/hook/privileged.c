@@ -469,9 +469,21 @@ static int close_range_part(unsigned int first, unsigned int last, void *flags) 
 }
 
 int close_range(unsigned int first, unsigned int last, int flags) {
-    // Close-on-exec only (CLOSE_RANGE_CLOEXEC) leaves the translator's files open
-    if (g_kept_fd_count > 0 && !(flags & CLOSE_RANGE_CLOEXEC)) {
-        return for_each_range_without(first, last, g_kept_fds, g_kept_fd_count, close_range_part, &flags);
+    // Close-on-exec only (CLOSE_RANGE_CLOEXEC) leaves the translator's files and g_root_fd open
+    int rfd = rootfd_get();
+    if ((g_kept_fd_count > 0 || rfd >= 0) && !(flags & CLOSE_RANGE_CLOEXEC)) {
+        int skip[CORTEX_MAX_KEPT_FDS + 1];
+        int nskip = 0;
+        int inserted = (rfd < 0);
+        for (int i = 0; i < g_kept_fd_count; i++) {
+            if (!inserted && rfd <= g_kept_fds[i]) {
+                if (rfd < g_kept_fds[i]) skip[nskip++] = rfd;
+                inserted = 1;
+            }
+            skip[nskip++] = g_kept_fds[i];
+        }
+        if (!inserted) skip[nskip++] = rfd;
+        return for_each_range_without(first, last, skip, nskip, close_range_part, &flags);
     }
     return close_range_all(first, last, flags);
 }

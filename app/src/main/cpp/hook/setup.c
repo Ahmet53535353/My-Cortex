@@ -40,6 +40,7 @@ static void init_cortex_hook(void) {
         cortex_copy_cstr(g_exec_runner, sizeof(g_exec_runner), curr_exec_runner);
     }
     if (g_cortex_root[0] != '\0') {
+        rootfd_init();
         const char *curr_tzdir = cortex_libc_getenv("TZDIR");
         if (!curr_tzdir || curr_tzdir[0] == '\0') {
             char tzdir_buf[PATH_MAX];

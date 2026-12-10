@@ -611,6 +611,9 @@ static int path_is_home_at(int dirfd, const char *path) {
         // The cheap test first: most paths are not in /home, and need no search for ".."
         return is_in_cortex_home(path) && !strstr(path, "..");
     }
+#ifdef CORTEX_HAS_ROOTFD
+    if (rootfd_is(dirfd)) return rootfd_rel_is_home(path) && !strstr(path, "..");
+#endif
     if (path && strstr(path, "..")) return 0;
     return dirfd == AT_FDCWD ? cwd_is_home() : home_fd_is(dirfd);
 }

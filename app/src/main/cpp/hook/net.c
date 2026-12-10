@@ -244,8 +244,8 @@ static void memfd_lock_closing(int fd);
 int close(int fd) {
     static int (*orig_close)(int) = NULL;
     if (!orig_close) orig_close = (int (*)(int))dlsym(RTLD_NEXT, "close");
-    // The ARM translator's memory file (privileged.c): left open, as if it were closed
-    if (g_kept_fd_count > 0 && is_kept_fd(fd)) return 0;
+    // The ARM translator's memory file (privileged.c) and O_PATH rootfs anchor: left open
+    if ((g_kept_fd_count > 0 && is_kept_fd(fd)) || rootfd_is(fd)) return 0;
     if (__atomic_load_n(&g_memfd_locks_used, __ATOMIC_RELAXED)) memfd_lock_closing(fd);
     clear_dns_redirect(fd);
     set_chosen_port_fd(fd, 0);
@@ -266,11 +266,14 @@ int dup(int oldfd) {
 int dup2(int oldfd, int newfd) {
     static int (*orig_dup2)(int, int) = NULL;
     if (!orig_dup2) orig_dup2 = (int (*)(int, int))dlsym(RTLD_NEXT, "dup2");
+    int old_rfd = -1;
     if (oldfd != newfd) {
+        old_rfd = rootfd_relocate_if(newfd);
         clear_dns_redirect(newfd);
         set_chosen_port_fd(newfd, is_chosen_port_fd(oldfd));
     }
     int ret = orig_dup2 ? orig_dup2(oldfd, newfd) : -1;
+    if (ret < 0 && old_rfd >= 0) rootfd_dup_failed(old_rfd);
     if (ret >= 0 && oldfd != newfd) synth_fd_copy(oldfd, newfd); // only once newfd is that file
     if (ret >= 0) home_fd_set(newfd, home_fd_is(oldfd));
     return ret;
@@ -279,11 +282,14 @@ int dup2(int oldfd, int newfd) {
 int dup3(int oldfd, int newfd, int flags) {
     static int (*orig_dup3)(int, int, int) = NULL;
     if (!orig_dup3) orig_dup3 = (int (*)(int, int, int))dlsym(RTLD_NEXT, "dup3");
+    int old_rfd = -1;
     if (oldfd != newfd) {
+        old_rfd = rootfd_relocate_if(newfd);
         clear_dns_redirect(newfd);
         set_chosen_port_fd(newfd, is_chosen_port_fd(oldfd));
     }
     int ret = orig_dup3 ? orig_dup3(oldfd, newfd, flags) : -1;
+    if (ret < 0 && old_rfd >= 0) rootfd_dup_failed(old_rfd);
     if (ret >= 0 && oldfd != newfd) synth_fd_copy(oldfd, newfd); // only once newfd is that file
     if (ret >= 0) home_fd_set(newfd, home_fd_is(oldfd));
     return ret;

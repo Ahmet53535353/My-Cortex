@@ -764,6 +764,13 @@ static int open_as_root_after_refusal(int dirfd, const char *target, int flags, 
     return fd;
 }
 
+typedef int (*cortex_openat_fn)(int, const char *, int, ...);
+static inline cortex_openat_fn cortex_orig_openat(void) {
+    static cortex_openat_fn fn = NULL;
+    if (!fn) fn = (cortex_openat_fn)cortex_next((void *)openat, "openat");
+    return fn;
+}
+
 // Hook open
 int open(const char *pathname, int flags, ...) {
     static int (*orig_open)(const char *, int, ...) = NULL;
@@ -777,40 +784,51 @@ int open(const char *pathname, int flags, ...) {
             pathname = exe_buf;
         }
     }
+    int rfd = rootfd_get();
+    cortex_openat_fn orig_oat = (rfd >= 0) ? cortex_orig_openat() : NULL;
+    const char *rel = orig_oat ? rootfd_rel_path(pathname) : NULL;
     char buf[PATH_MAX];
-    const char *target = rewrite_path(pathname, buf, sizeof(buf));
+    const char *target = rel ? rel : rewrite_path(pathname, buf, sizeof(buf));
+    int call_dirfd = rel ? rfd : AT_FDCWD;
     if (open_needs_mode(flags)) {
         va_list args;
         va_start(args, flags);
         mode_t mode = va_arg(args, mode_t);
         va_end(args);
-        int is_home = path_is_home_at(AT_FDCWD, target);
-        int is_new = (flags & O_CREAT) && ids_records_new_files() && ow_name_is_new(AT_FDCWD, target);
-        int fd = orig_open(target, flags, mode);
-        if (fd < 0 && (flags & O_CREAT) && refused_in_repaired_dir(AT_FDCWD, target)) fd = orig_open(target, flags, mode);
-        if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(AT_FDCWD, target, flags, mode, 1);
+        int is_home = path_is_home_at(call_dirfd, target);
+        int is_new = (flags & O_CREAT) && ids_records_new_files() && ow_name_is_new(call_dirfd, target);
+        int fd = rel ? orig_oat(rfd, rel, flags, mode) : orig_open(target, flags, mode);
+        if (fd < 0 && errno == EACCES) {
+            const char *full = rel ? rewrite_path(pathname, buf, sizeof(buf)) : target;
+            if ((flags & O_CREAT) && refused_in_repaired_dir(AT_FDCWD, full)) fd = orig_open(full, flags, mode);
+            if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(AT_FDCWD, full, flags, mode, 1);
+        }
         if (fd >= 0) {
             home_fd_set(fd, is_home);
             if (is_new) ow_record_new_at(fd, NULL, 0);
         }
         return fd;
     }
-    int is_home = path_is_home_at(AT_FDCWD, target);
-    int fd = orig_open(target, flags);
-    if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(AT_FDCWD, target, flags, 0, 0);
-    if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fd = open_synthetic_proc_version(pathname, flags);
-        is_home = 0;
+    int is_home = path_is_home_at(call_dirfd, target);
+    int fd = rel ? orig_oat(rfd, rel, flags) : orig_open(target, flags);
+    if (fd < 0 && errno == EACCES) {
+        const char *full = rel ? rewrite_path(pathname, buf, sizeof(buf)) : target;
+        fd = open_as_root_after_refusal(AT_FDCWD, full, flags, 0, 0);
     }
-    fd = proc_status_presented(pathname, fd, flags);
+    if (!rel) {
+        if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+            fd = open_synthetic_proc_version(pathname, flags);
+            is_home = 0;
+        }
+        fd = proc_status_presented(pathname, fd, flags);
+    }
     if (fd >= 0) home_fd_set(fd, is_home);
     return fd;
 }
 
 // Hook openat
 int openat(int dirfd, const char *pathname, int flags, ...) {
-    static int (*orig_openat)(int, const char *, int, ...) = NULL;
-    if (!orig_openat) orig_openat = (int (*)(int, const char *, int, ...))cortex_next((void *)openat, "openat");
+    cortex_openat_fn orig_openat = cortex_orig_openat();
     init_cortex_hook();
     char exe_buf[PATH_MAX];
     if (is_proc_self_exe(pathname)) {
@@ -820,35 +838,48 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
             pathname = exe_buf;
         }
     }
+    int rfd = (pathname && pathname[0] == '/') ? rootfd_get() : -1;
+    const char *rel = (rfd >= 0 && orig_openat) ? rootfd_rel_path(pathname) : NULL;
+    int call_dirfd = rel ? rfd : dirfd;
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
+    const char *target = rel ? rel : ((pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname);
     if (open_needs_mode(flags)) {
         va_list args;
         va_start(args, flags);
         mode_t mode = va_arg(args, mode_t);
         va_end(args);
-        int is_home = path_is_home_at(dirfd, target);
-        int is_new = (flags & O_CREAT) && ids_records_new_files() && ow_name_is_new(dirfd, target);
-        int fd = orig_openat(dirfd, target, flags, mode);
-        if (fd < 0 && (flags & O_CREAT) && refused_in_repaired_dir(dirfd, target)) fd = orig_openat(dirfd, target, flags, mode);
-        if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(dirfd, target, flags, mode, 1);
+        int is_home = path_is_home_at(call_dirfd, target);
+        int is_new = (flags & O_CREAT) && ids_records_new_files() && ow_name_is_new(call_dirfd, target);
+        int fd = orig_openat(call_dirfd, target, flags, mode);
+        if (fd < 0 && errno == EACCES) {
+            int fb_dirfd = rel ? AT_FDCWD : dirfd;
+            const char *fb_target = rel ? rewrite_path(pathname, buf, sizeof(buf)) : target;
+            if ((flags & O_CREAT) && refused_in_repaired_dir(fb_dirfd, fb_target)) fd = orig_openat(fb_dirfd, fb_target, flags, mode);
+            if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(fb_dirfd, fb_target, flags, mode, 1);
+        }
         if (fd >= 0) {
             home_fd_set(fd, is_home);
             if (is_new) ow_record_new_at(fd, NULL, 0);
         }
         return fd;
     }
-    int is_home = path_is_home_at(dirfd, target);
-    int fd = orig_openat(dirfd, target, flags);
-    if (fd < 0 && errno == EACCES) fd = open_as_root_after_refusal(dirfd, target, flags, 0, 0);
-    if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fd = open_synthetic_proc_version(pathname, flags);
-        is_home = 0;
+    int is_home = path_is_home_at(call_dirfd, target);
+    int fd = orig_openat(call_dirfd, target, flags);
+    if (fd < 0 && errno == EACCES) {
+        int fb_dirfd = rel ? AT_FDCWD : dirfd;
+        const char *fb_target = rel ? rewrite_path(pathname, buf, sizeof(buf)) : target;
+        fd = open_as_root_after_refusal(fb_dirfd, fb_target, flags, 0, 0);
     }
-    if (fd >= 0 && pathname && (pathname[0] == '/' ? strncmp(pathname, "/proc/", 6) == 0 : strstr(pathname, "status") != NULL)) {
-        char pbuf[PATH_MAX];
-        const char *pp = proc_at_path(dirfd, pathname, pbuf, sizeof(pbuf));
-        if (pp) fd = proc_status_presented(pp, fd, flags);
+    if (!rel) {
+        if (fd < 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+            fd = open_synthetic_proc_version(pathname, flags);
+            is_home = 0;
+        }
+        if (fd >= 0 && pathname && (pathname[0] == '/' ? strncmp(pathname, "/proc/", 6) == 0 : strstr(pathname, "status") != NULL)) {
+            char pbuf[PATH_MAX];
+            const char *pp = proc_at_path(dirfd, pathname, pbuf, sizeof(pbuf));
+            if (pp) fd = proc_status_presented(pp, fd, flags);
+        }
     }
     if (fd >= 0) home_fd_set(fd, is_home);
     return fd;
@@ -1233,24 +1264,41 @@ DIR *opendir(const char *name) {
 }
 
 // Hook stat
+typedef int (*cortex_fstatat_fn)(int, const char *, struct stat *, int);
+static inline cortex_fstatat_fn cortex_orig_fstatat(void) {
+    static cortex_fstatat_fn fn = NULL;
+    if (!fn) fn = (cortex_fstatat_fn)cortex_next((void *)fstatat, "fstatat");
+    return fn;
+}
+
 int stat(const char *pathname, struct stat *statbuf) {
     static int (*orig_stat)(const char *, struct stat *) = NULL;
     if (!orig_stat) orig_stat = (int (*)(const char *, struct stat *))cortex_next((void *)stat, "stat");
+    int rfd = rootfd_get();
+    cortex_fstatat_fn orig_fsa = (rfd >= 0) ? cortex_orig_fstatat() : NULL;
+    const char *rel = orig_fsa ? rootfd_rel_path(pathname) : NULL;
     char buf[PATH_MAX];
-    const char *target = rewrite_path(pathname, buf, sizeof(buf));
-    int ret = orig_stat ? orig_stat(target, statbuf) : -1;
+    char alt[PATH_MAX];
+    const char *target = rel ? rel : rewrite_path(pathname, buf, sizeof(buf));
+    int call_dirfd = rel ? rfd : AT_FDCWD;
+    int ret = rel ? orig_fsa(rfd, rel, statbuf, 0) : (orig_stat ? orig_stat(target, statbuf) : -1);
     if (ret != 0 && errno == ENOENT) {
-        char alt[PATH_MAX];
-        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
-        if (retry) ret = orig_stat(retry, statbuf);
+        const char *full = rel ? rewrite_path(pathname, buf, sizeof(buf)) : target;
+        const char *retry = usrmerge_retry_path(full, alt, sizeof(alt));
+        if (retry && orig_stat) {
+            ret = orig_stat(retry, statbuf);
+            if (ret == 0) { target = retry; call_dirfd = AT_FDCWD; }
+        }
     }
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fill_synthetic_proc_version_stat(pathname, statbuf);
-        errno = 0;
-        return 0;
+    if (!rel) {
+        if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+            fill_synthetic_proc_version_stat(pathname, statbuf);
+            errno = 0;
+            return 0;
+        }
+        if (ret == 0 && proc_present_owner(pathname, 1, &statbuf->st_uid, &statbuf->st_gid)) return ret;
     }
-    if (ret == 0 && proc_present_owner(pathname, 1, &statbuf->st_uid, &statbuf->st_gid)) return ret;
-    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(AT_FDCWD, target));
+    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(call_dirfd, target));
     return ret;
 }
 
@@ -1360,63 +1408,73 @@ static void link_size_as_read(int dirfd, const char *pathname, const char *targe
 int lstat(const char *pathname, struct stat *statbuf) {
     static int (*orig_lstat)(const char *, struct stat *) = NULL;
     if (!orig_lstat) orig_lstat = (int (*)(const char *, struct stat *))cortex_next((void *)lstat, "lstat");
+    int rfd = rootfd_get();
+    cortex_fstatat_fn orig_fsa = (rfd >= 0) ? cortex_orig_fstatat() : NULL;
+    const char *rel = orig_fsa ? rootfd_rel_path(pathname) : NULL;
     char buf[PATH_MAX];
-    const char *target = rewrite_path(pathname, buf, sizeof(buf));
-    int ret = orig_lstat ? orig_lstat(target, statbuf) : -1;
     char alt[PATH_MAX];
+    const char *target = rel ? rel : rewrite_path(pathname, buf, sizeof(buf));
+    int call_dirfd = rel ? rfd : AT_FDCWD;
+    int ret = rel ? orig_fsa(rfd, rel, statbuf, AT_SYMLINK_NOFOLLOW) : (orig_lstat ? orig_lstat(target, statbuf) : -1);
     if (ret != 0 && errno == ENOENT) {
-        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
-        if (retry) {
+        const char *full = rel ? rewrite_path(pathname, buf, sizeof(buf)) : target;
+        const char *retry = usrmerge_retry_path(full, alt, sizeof(alt));
+        if (retry && orig_lstat) {
             ret = orig_lstat(retry, statbuf);
-            if (ret == 0) target = retry;
+            if (ret == 0) { target = retry; call_dirfd = AT_FDCWD; }
         }
     }
     if (ret == 0 && statbuf && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
         readlink_result_may_change(pathname, (long long)statbuf->st_size)) {
-        link_size_as_read(AT_FDCWD, pathname, target, statbuf);
+        link_size_as_read(call_dirfd, pathname, target, statbuf);
     }
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
-        fill_synthetic_proc_version_stat(pathname, statbuf);
-        errno = 0;
-        return 0;
+    if (!rel) {
+        if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+            fill_synthetic_proc_version_stat(pathname, statbuf);
+            errno = 0;
+            return 0;
+        }
+        if (ret == 0 && proc_present_owner(pathname, 0, &statbuf->st_uid, &statbuf->st_gid)) return ret;
     }
-    if (ret == 0 && proc_present_owner(pathname, 0, &statbuf->st_uid, &statbuf->st_gid)) return ret;
-    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(AT_FDCWD, target));
+    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(call_dirfd, target));
     return ret;
 }
 
 // Hook fstatat
 int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
-    static int (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
-    if (!orig_fstatat) orig_fstatat = (int (*)(int, const char *, struct stat *, int))cortex_next((void *)fstatat, "fstatat");
+    cortex_fstatat_fn orig_fstatat = cortex_orig_fstatat();
+    int rfd = (pathname && pathname[0] == '/') ? rootfd_get() : -1;
+    const char *rel = (rfd >= 0 && orig_fstatat) ? rootfd_rel_path(pathname) : NULL;
+    int call_dirfd = rel ? rfd : dirfd;
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
-    int ret = orig_fstatat ? orig_fstatat(dirfd, target, statbuf, flags) : -1;
     char alt[PATH_MAX];
+    const char *target = rel ? rel : ((pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname);
+    int ret = orig_fstatat ? orig_fstatat(call_dirfd, target, statbuf, flags) : -1;
     if (ret != 0 && errno == ENOENT && pathname && pathname[0] == '/') {
-        const char *retry = usrmerge_retry_path(target, alt, sizeof(alt));
+        const char *full = rel ? rewrite_path(pathname, buf, sizeof(buf)) : target;
+        const char *retry = usrmerge_retry_path(full, alt, sizeof(alt));
         if (retry) {
             ret = orig_fstatat(dirfd, retry, statbuf, flags);
-            if (ret == 0) target = retry;
+            if (ret == 0) { target = retry; call_dirfd = dirfd; }
         }
     }
     if (ret == 0 && statbuf && (flags & AT_SYMLINK_NOFOLLOW) && S_ISLNK(statbuf->st_mode) && g_cortex_root[0] != '\0' && target &&
         readlink_result_may_change(pathname, (long long)statbuf->st_size)) {
-        link_size_as_read(dirfd, pathname, target, statbuf);
+        link_size_as_read(call_dirfd, pathname, target, statbuf);
     }
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+    if (!rel && ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
         fill_synthetic_proc_version_stat(pathname, statbuf);
         errno = 0;
         return 0;
     }
     if (ret == 0) ids_load_app();
-    if (ret == 0 && statbuf->st_uid == __atomic_load_n(&g_app_uid, __ATOMIC_RELAXED)) {
+    if (!rel && ret == 0 && statbuf->st_uid == __atomic_load_n(&g_app_uid, __ATOMIC_RELAXED)) {
         char pbuf[PATH_MAX];
         const char *pp = proc_name_worth_resolving(pathname)
                              ? proc_at_path(dirfd, pathname, pbuf, sizeof(pbuf)) : NULL;
         if (pp && proc_present_owner(pp, !(flags & AT_SYMLINK_NOFOLLOW), &statbuf->st_uid, &statbuf->st_gid)) return ret;
     }
-    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(dirfd, target));
+    if (ret == 0) apply_stat_emulation_for(statbuf, path_is_home_at(call_dirfd, target));
     return ret;
 }
 
@@ -1500,16 +1558,17 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
     __asm__ volatile("" : "+r"(pathname), "+r"(statxbuf));
     static int (*orig_statx)(int, const char *, int, unsigned int, struct statx *) = NULL;
     if (!orig_statx) orig_statx = (int (*)(int, const char *, int, unsigned int, struct statx *))dlsym(RTLD_NEXT, "statx");
+    int rfd = (pathname && pathname[0] == '/') ? rootfd_get() : -1;
+    const char *rel = (rfd >= 0 && orig_statx) ? rootfd_rel_path(pathname) : NULL;
+    int call_dirfd = rel ? rfd : dirfd;
     char buf[PATH_MAX];
-    const char *target = (pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname;
-    int ret = orig_statx ? orig_statx(dirfd, target, flags, mask, statxbuf) : -1;
-    if (ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
+    const char *target = rel ? rel : ((pathname && pathname[0] == '/') ? rewrite_path(pathname, buf, sizeof(buf)) : pathname);
+    int ret = orig_statx ? orig_statx(call_dirfd, target, flags, mask, statxbuf) : -1;
+    if (!rel && ret != 0 && is_proc_version_fallback_err(errno) && is_proc_version_path(pathname)) {
         fill_synthetic_proc_version_statx(pathname, statxbuf);
         errno = 0;
         return 0;
     }
-    // The file as the kernel names it, before an emulated link changes its inode number: the key of
-    // a recorded owner
     uint64_t ow_dev = 0, ow_ino = 0;
     if (ret == 0 && statxbuf && ow_maybe_any()) {
         ow_dev = (uint64_t)makedev(statxbuf->stx_dev_major, statxbuf->stx_dev_minor);
@@ -1518,7 +1577,7 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
         } else {
             int saved_errno = errno;
             struct stat st;
-            if (ow_real_fstatat(dirfd, target, &st, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT)) == 0) {
+            if (ow_real_fstatat(call_dirfd, target, &st, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT)) == 0) {
                 ow_dev = (uint64_t)st.st_dev;
                 ow_ino = (uint64_t)st.st_ino;
             }
@@ -1530,10 +1589,8 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
         struct statx full;
         const struct statx *sx = statxbuf;
         if ((statxbuf->stx_mask & needed) != needed) {
-            // The caller asked for less ("stat -c %h" for the link count only): what an emulated
-            // link is recognized by
             int saved_errno = errno;
-            sx = orig_statx(dirfd, target, flags, needed, &full) == 0 && (full.stx_mask & needed) == needed ? &full : NULL;
+            sx = orig_statx(call_dirfd, target, flags, needed, &full) == 0 && (full.stx_mask & needed) == needed ? &full : NULL;
             errno = saved_errno;
         }
         if (sx) {
@@ -1553,7 +1610,7 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
         }
     }
     if (ret == 0) ids_load_app();
-    if (ret == 0 && statxbuf && (statxbuf->stx_mask & STATX_UID) && statxbuf->stx_uid == (uint32_t)__atomic_load_n(&g_app_uid, __ATOMIC_RELAXED)) {
+    if (!rel && ret == 0 && statxbuf && (statxbuf->stx_mask & STATX_UID) && statxbuf->stx_uid == (uint32_t)__atomic_load_n(&g_app_uid, __ATOMIC_RELAXED)) {
         char pbuf[PATH_MAX];
         uid_t pu = (uid_t)statxbuf->stx_uid;
         gid_t pg = (gid_t)statxbuf->stx_gid;
@@ -1566,7 +1623,7 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
         }
     }
     if (ret == 0 && statxbuf) {
-        int is_home = path_is_home_at(dirfd, target);
+        int is_home = path_is_home_at(call_dirfd, target);
         uid_t uid = (uid_t)statxbuf->stx_uid;
         gid_t gid = (gid_t)statxbuf->stx_gid;
         present_owner_ex((statxbuf->stx_mask & STATX_UID) ? &uid : NULL,

@@ -84,6 +84,7 @@ static void *cortex_next(void *own, const char *name) {
 // the static functions of earlier ones).
 #include "hook/syscalls.c"
 #include "hook/paths.c"
+#include "hook/rootfd.c"
 #include "hook/hardlinks.c"
 #include "hook/ids.c"
 #include "hook/signals.c"
