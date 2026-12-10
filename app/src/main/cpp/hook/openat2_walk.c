@@ -15,23 +15,16 @@
 #define CORTEX_RESOLVE_IN_ROOT 0x10
 #define CORTEX_RESOLVE_CACHED 0x20
 #define CORTEX_RESOLVE_ALL 0x3f
-#define CORTEX_WALK_FDS_INLINE 64
 #define CORTEX_WALK_MAX_LINKS 40
 
-static int openat2_walk_grow(int **fds, int *fds_inline, size_t *cap) {
-    size_t ncap = *cap * 2;
-    int *n = *fds == fds_inline ? malloc(ncap * sizeof(int)) : realloc(*fds, ncap * sizeof(int));
-    if (!n) return 0;
-    if (*fds == fds_inline) memcpy(n, fds_inline, *cap * sizeof(int));
-    *fds = n;
-    *cap = ncap;
-    return 1;
-}
+#include "openat2_dirstack.c"
 
-static void openat2_walk_close(int *fds, int depth) {
-    for (int i = depth; i >= 0; i--) {
-        if (fds[i] >= 0) close(fds[i]);
+static int dirstack_openat(struct openat2_dirstack *ds, int dirfd, const char *path, int flags, mode_t mode) {
+    int fd = openat(dirfd, path, flags, mode);
+    if (fd < 0 && errno == EMFILE && dirstack_evict_middle(ds) > 0) {
+        fd = openat(dirfd, path, flags, mode);
     }
+    return fd;
 }
 
 // Returns the new descriptor, or -1 with errno set as the kernel's openat2() would set it.
@@ -75,25 +68,23 @@ static int cortex_openat2_walk(int dirfd, const char *path, int flags, mode_t mo
     memcpy(bufs[0], path, plen + 1);
     char *p = bufs[0];
 
-    // One descriptor per directory walked into (".." goes back to the one before, never above the
-    // start); on the stack up to 64 levels, on the heap beyond
-    int fds_inline[CORTEX_WALK_FDS_INLINE];
-    int *fds = fds_inline;
-    size_t fds_cap = CORTEX_WALK_FDS_INLINE;
-    int depth = 0;
+    int root_fd = -1;
     if (p[0] == '/') {
         if (resolve & CORTEX_RESOLVE_BENEATH) {
             errno = EXDEV;
             return -1;
         }
         // RESOLVE_IN_ROOT: "/" is dirfd itself; otherwise the real "/"
-        fds[0] = (resolve & CORTEX_RESOLVE_IN_ROOT)
+        root_fd = (resolve & CORTEX_RESOLVE_IN_ROOT)
             ? (dirfd == AT_FDCWD ? openat(AT_FDCWD, ".", O_PATH | O_DIRECTORY | O_CLOEXEC) : fcntl(dirfd, F_DUPFD_CLOEXEC, 0))
             : (int)syscall(SYS_openat, (long)AT_FDCWD, (long)"/", (long)(O_PATH | O_DIRECTORY | O_CLOEXEC), 0L, 0L, 0L);
     } else {
-        fds[0] = dirfd == AT_FDCWD ? openat(AT_FDCWD, ".", O_PATH | O_DIRECTORY | O_CLOEXEC) : fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+        root_fd = dirfd == AT_FDCWD ? openat(AT_FDCWD, ".", O_PATH | O_DIRECTORY | O_CLOEXEC) : fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
     }
-    if (fds[0] < 0) return -1;
+    if (root_fd < 0) return -1;
+
+    struct openat2_dirstack ds;
+    dirstack_init(&ds, root_fd);
     const int root_fd_is_scope = scoped;
 
     int links = 0;
@@ -103,7 +94,7 @@ static int cortex_openat2_walk(int dirfd, const char *path, int flags, mode_t mo
         while (*p == '/') p++;
         if (*p == '\0') {
             // the path ended in a directory ("dir/", ".", "..")
-            result = openat(fds[depth], ".", flags, mode);
+            result = dirstack_openat(&ds, dirstack_cur_fd(&ds), ".", flags, mode);
             if (result < 0) err = errno;
             break;
         }
@@ -127,31 +118,35 @@ static int cortex_openat2_walk(int dirfd, const char *path, int flags, mode_t mo
             continue;
         }
         if (strcmp(comp, "..") == 0) {
-            if (depth > 0) {
-                close(fds[depth]);
-                depth--;
-            } else if (resolve & CORTEX_RESOLVE_BENEATH) {
-                err = EXDEV;
+            int pop_rc = dirstack_pop(&ds);
+            if (pop_rc < 0) {
+                err = errno;
                 break;
-            } else if (!(resolve & CORTEX_RESOLVE_IN_ROOT)) {
-                // not scoped: the real parent of the starting directory
-                int up = openat(fds[0], "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
-                if (up < 0) {
-                    err = errno;
+            }
+            if (pop_rc == 1) {
+                if (resolve & CORTEX_RESOLVE_BENEATH) {
+                    err = EXDEV;
                     break;
                 }
-                close(fds[0]);
-                fds[0] = up;
+                if (!(resolve & CORTEX_RESOLVE_IN_ROOT)) {
+                    // not scoped: the real parent of the starting directory
+                    int up = dirstack_openat(&ds, dirstack_cur_fd(&ds), "..", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+                    if (up < 0) {
+                        err = errno;
+                        break;
+                    }
+                    dirstack_replace_root(&ds, up);
+                }
+                // RESOLVE_IN_ROOT: ".." of the root is the root
             }
-            // RESOLVE_IN_ROOT: ".." of the root is the root
             p = rest;
             continue;
         }
 
-        int fd = openat(fds[depth], comp, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        int fd = dirstack_openat(&ds, dirstack_cur_fd(&ds), comp, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
         if (fd < 0) {
             if (is_last && !trailing_slash && errno == ENOENT && (flags & O_CREAT)) {
-                result = openat(fds[depth], comp, flags | O_NOFOLLOW, mode);
+                result = dirstack_openat(&ds, dirstack_cur_fd(&ds), comp, flags | O_NOFOLLOW, mode);
                 if (result < 0) err = errno;
             } else if (is_last && trailing_slash && errno == ENOENT && (flags & O_CREAT)) {
                 err = EISDIR; // "name/" cannot be created as a file
@@ -170,7 +165,7 @@ static int cortex_openat2_walk(int dirfd, const char *path, int flags, mode_t mo
             if (is_last && !trailing_slash && (flags & O_NOFOLLOW)) {
                 // the link itself (O_PATH) or ELOOP, as the kernel decides
                 close(fd);
-                result = openat(fds[depth], comp, flags, mode);
+                result = dirstack_openat(&ds, dirstack_cur_fd(&ds), comp, flags, mode);
                 if (result < 0) err = errno;
                 break;
             }
@@ -186,7 +181,7 @@ static int cortex_openat2_walk(int dirfd, const char *path, int flags, mode_t mo
                 break;
             }
             char target[PATH_MAX];
-            ssize_t tlen = readlinkat(fds[depth], comp, target, sizeof(target) - 1);
+            ssize_t tlen = readlinkat(dirstack_cur_fd(&ds), comp, target, sizeof(target) - 1);
             close(fd);
             if (tlen <= 0) {
                 err = tlen == 0 ? ENOENT : errno;
@@ -201,15 +196,16 @@ static int cortex_openat2_walk(int dirfd, const char *path, int flags, mode_t mo
                 // back to the root: dirfd's for RESOLVE_IN_ROOT, else the real "/"
                 if (!root_fd_is_scope) {
                     int r = (int)syscall(SYS_openat, (long)AT_FDCWD, (long)"/", (long)(O_PATH | O_DIRECTORY | O_CLOEXEC), 0L, 0L, 0L);
+                    if (r < 0 && errno == EMFILE && dirstack_evict_middle(&ds) > 0) {
+                        r = (int)syscall(SYS_openat, (long)AT_FDCWD, (long)"/", (long)(O_PATH | O_DIRECTORY | O_CLOEXEC), 0L, 0L, 0L);
+                    }
                     if (r < 0) {
                         err = errno;
                         break;
                     }
-                    openat2_walk_close(fds, depth);
-                    fds[0] = r;
-                    depth = 0;
+                    dirstack_replace_root(&ds, r);
                 } else {
-                    while (depth > 0) close(fds[depth--]);
+                    dirstack_reset_to_root(&ds);
                 }
             }
             // target + rest, in the other buffer
@@ -227,10 +223,10 @@ static int cortex_openat2_walk(int dirfd, const char *path, int flags, mode_t mo
         }
         if (is_last && !trailing_slash) {
             close(fd);
-            result = openat(fds[depth], comp, flags | O_NOFOLLOW, mode);
+            result = dirstack_openat(&ds, dirstack_cur_fd(&ds), comp, flags | O_NOFOLLOW, mode);
             if (result < 0) {
                 err = errno;
-            } else if (!(flags & O_NOFOLLOW)) {
+            } else if (!(flags & O_NOFOLLOW) || (resolve & CORTEX_RESOLVE_NO_SYMLINKS)) {
                 // replaced by a symlink since it was looked at: O_PATH opened the link itself, which
                 // the caller did not ask for (the kernel would have followed it, or refused it)
                 struct stat st2;
@@ -247,16 +243,14 @@ static int cortex_openat2_walk(int dirfd, const char *path, int flags, mode_t mo
             err = ENOTDIR;
             break;
         }
-        if ((size_t)depth + 1 >= fds_cap && !openat2_walk_grow(&fds, fds_inline, &fds_cap)) {
+        if (dirstack_push(&ds, comp, clen, fd) != 0) {
+            err = errno;
             close(fd);
-            err = ENOMEM;
             break;
         }
-        fds[++depth] = fd;
         p = rest;
     }
-    openat2_walk_close(fds, depth);
-    if (fds != fds_inline) free(fds);
+    dirstack_destroy(&ds);
     if (result < 0) errno = err ? err : EIO;
     return result;
 }
