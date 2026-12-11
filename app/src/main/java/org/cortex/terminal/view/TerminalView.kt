@@ -73,16 +73,22 @@ class TerminalView @JvmOverloads constructor(
                 previous?.setFocused(false)
                 value?.setFocused(hasWindowFocus())
                 cursorBlinkOn = true
+                // The search and the links were the old session's: its marks are taken off its rows
+                if (previous != null && searchQuery.isNotEmpty()) {
+                    try {
+                        previous.emulator.lock.withLock { previous.emulator.buffer.clearSearchHighlights() }
+                    } catch (_: Exception) {}
+                }
+                searchHits = emptyList()
+                searchIndex = -1
+                searchQuery = ""
+                urlHits = emptyList()
+                urlRefreshCounter = 0
+                onSearchChanged?.invoke("", -1, 0)
             }
             isCtrlPressed = false
             isAltPressed = false
-            searchHits = emptyList()
-            searchIndex = -1
-            searchQuery = ""
-            urlHits = emptyList()
-            urlRefreshCounter = 0
             updateTerminalDimensions()
-            onSearchChanged?.invoke("", -1, 0)
             postInvalidate()
         }
 
@@ -93,7 +99,9 @@ class TerminalView @JvmOverloads constructor(
         if (urlRefreshCounter % 90 == 0) {
             try { refreshUrlLinks() } catch (_: Exception) {}
             if (searchQuery.isNotEmpty()) {
-                try { startSearch(searchQuery) } catch (_: Exception) {}
+                // The search belongs to the UI thread, where its buttons move through it
+                val query = searchQuery
+                post { if (searchQuery == query) try { refreshSearch() } catch (_: Exception) {} }
             }
         }
         postScreenUpdate()
@@ -341,6 +349,7 @@ class TerminalView @JvmOverloads constructor(
     var onSearchChanged: ((query: String, index: Int, total: Int) -> Unit)? = null
 
     // ---- Clickable URL links ----
+    @Volatile
     var urlHits: List<TerminalSearch.UrlHit> = emptyList()
         private set
     var onUrlTapped: ((url: String) -> Unit)? = null
@@ -414,11 +423,11 @@ class TerminalView @JvmOverloads constructor(
             val row = ((touchY / charHeight) + 1).toInt().coerceIn(1, rows)
             val isUp = lines > 0
             val count = kotlin.math.abs(lines)
-            val sb = StringBuilder()
+            val out = java.io.ByteArrayOutputStream()
             for (i in 0 until count) {
-                sb.append(emulator.getMouseScrollSequence(isUp, col, row))
+                out.write(emulator.getMouseScrollSequence(isUp, col, row))
             }
-            session.write(sb.toString())
+            session.write(out.toByteArray())
             return true
         } else if (isAlternate) {
             val isAppCursor = emulator.isApplicationCursorKeys
@@ -649,7 +658,11 @@ class TerminalView @JvmOverloads constructor(
         if (width > 0 && height > 0 && charWidth > 0 && charHeight > 0) {
             val newCols = max(10, (width / charWidth).toInt())
             val newRows = max(4, (height / charHeight).toInt())
-            if (newCols != cols || newRows != rows) {
+            // A session that was not on screen when the view changed size (another tab during a
+            // rotation) still has the old size: it is told too
+            val buffer = session?.emulator?.buffer
+            val sessionDiffers = buffer != null && (buffer.rows != newRows || buffer.cols != newCols)
+            if (newCols != cols || newRows != rows || sessionDiffers) {
                 cols = newCols
                 rows = newRows
                 scrollOffset = 0
@@ -1313,6 +1326,9 @@ class TerminalView @JvmOverloads constructor(
         s = s.replace(Regex("\\\\[\\r\\n]+\\s*"), " ")
         // Replace internal newlines with space to prevent splitting and accidental execution
         s = s.replace(Regex("[\\r\\n]+"), " ")
+        // Control characters other than tab are keys, not text: Ctrl-O runs the line in bash, ESC
+        // starts a sequence. A pasted text must not press them (pastejacking).
+        s = s.filter { c -> c == '\t' || (c >= ' ' && c.code !in 0x7f..0x9f) }
         return s
     }
 
@@ -1557,6 +1573,37 @@ class TerminalView @JvmOverloads constructor(
         postInvalidate()
     }
 
+    /**
+     * Searches again for the same text after new output, on the UI thread: the hit that was current
+     * stays current (found by its row and column), and the view does not move to it.
+     */
+    private fun refreshSearch() {
+        val emulator = session?.emulator ?: return
+        val query = searchQuery
+        if (query.isEmpty()) return
+        emulator.lock.withLock {
+            val old = searchHits.getOrNull(searchIndex)
+            val oldRow = old?.let { emulator.buffer.rowForIndex(it.row) }
+            val hits = TerminalSearch.findAll(emulator.buffer, query, ignoreCase = true)
+            var index = -1
+            if (old != null && oldRow != null) {
+                for (k in hits.indices.reversed()) {
+                    val h = hits[k]
+                    if (h.startCol == old.startCol && emulator.buffer.rowForIndex(h.row) === oldRow) {
+                        index = k
+                        break
+                    }
+                }
+            }
+            if (index < 0) index = if (hits.isEmpty()) -1 else hits.size - 1
+            searchHits = hits
+            searchIndex = index
+            emulator.buffer.markSearchHits(hits, index)
+        }
+        postSearchChanged()
+        postInvalidate()
+    }
+
     fun nextSearchHit() {
         if (searchHits.isEmpty()) return
         val emulator = session?.emulator ?: return
@@ -1643,15 +1690,19 @@ class TerminalView @JvmOverloads constructor(
             }
         }
 
-        if (urlHits.isEmpty()) return false
-        for (u in urlHits) {
-            if (u.row == bufferRow && col in u.startCol..u.endCol) {
-                val url = TerminalSearch.normalizeUrl(u.url)
-                onUrlTapped?.invoke(url)
-                return true
-            }
-        }
-        return false
+        val hits = urlHits
+        if (hits.isEmpty() || emulator == null) return false
+        // The rows moved since the links were found when output scrolled: a link is matched by the row
+        // it was found in, which still shows it while its cells are marked
+        val url = emulator.lock.withLock {
+            val tapped = emulator.buffer.rowForIndex(bufferRow) ?: return@withLock null
+            if (col !in 0 until tapped.cols || !tapped.isUrlLink[col]) return@withLock null
+            hits.firstOrNull { u ->
+                col in u.startCol..u.endCol && (if (u.rowRef != null) u.rowRef === tapped else u.row == bufferRow)
+            }?.url
+        } ?: return false
+        onUrlTapped?.invoke(TerminalSearch.normalizeUrl(url))
+        return true
     }
 
 
@@ -1698,16 +1749,67 @@ class TerminalView @JvmOverloads constructor(
             "image/*"
         )
         EditorInfoCompat.setContentMimeTypes(outAttrs, mimeTypes)
-        // The keyboard is shown a line of its own (IME_LINE) with the cursor at its end
-        outAttrs.initialSelStart = IME_LINE.length
-        outAttrs.initialSelEnd = IME_LINE.length
+        // The keyboard is shown a line of its own: IME_SPACES spaces with the cursor at their end
+        outAttrs.initialSelStart = IME_SPACES
+        outAttrs.initialSelEnd = IME_SPACES
 
         val baseConnection = object : BaseInputConnection(this, false) {
             private val composingText = StringBuilder()
             private var batchDepth = 0
             private var linePending = false
 
-            private fun bufferText(): String = IME_LINE + composingText.toString()
+            /**
+             * The spaces the keyboard sees before what it is composing. The line is kept the way an
+             * editor would keep it (#93): what the keyboard commits makes it longer and what it deletes
+             * shorter, so the cursor reported back is always where the keyboard expects it. Before, the
+             * line was one space put back after every delete: the keyboard counted its cursor one back,
+             * the app reported it where it was, Android passed on no change (the same values as last
+             * time), and the next syllable seemed to the keyboard to start somewhere else, so it was
+             * broken up into its letters (ㅎㅏㄴ for 한). Spaces and not the real text: the command line
+             * is the program's, and a keyboard that sees letters before the cursor offers to rework them.
+             */
+            private var spaces = IME_SPACES
+
+            /**
+             * How many of the characters before the cursor the keyboard typed itself on this command
+             * line (and are still there): a delete of more than one at once (a word deleted with a
+             * gesture) can only reach as far as those. The rest of the line is only spaces to the
+             * keyboard, and a word of 256 of them must not become 256 Backspaces.
+             */
+            private var typed = 0
+
+            /** Where the cursor is on the keyboard's line: after the spaces and what is composed. */
+            fun cursor(): Int = spaces + composingText.length
+
+            /** What the keyboard composed stays on the line, before the cursor, as text it typed. */
+            private fun keepComposed() {
+                spaces += composingText.length
+                typed += composingText.length
+                composingText.setLength(0)
+            }
+
+            /**
+             * The keyboard deleted [count] characters before the cursor, outside what it composes. When
+             * few spaces are left and nothing is composed the line is made long again (a held Backspace
+             * stops when the keyboard sees nothing more to delete); the keyboard takes that as a cursor
+             * it did not move, which is harmless with nothing composed.
+             */
+            private fun spacesDeleted(count: Int) {
+                spaces = (spaces - count).coerceAtLeast(0)
+                typed = (typed - count).coerceAtLeast(0)
+                if (composingText.isEmpty() && spaces < IME_SPACES / 4) spaces = IME_SPACES
+            }
+
+            /**
+             * At the end of a command line (Enter) the line is made the length it started with again if
+             * it grew long or ran short (a held backspace deletes a space each time: it stops when there
+             * are none). The keyboard composes nothing then, so it takes the new cursor as one it moved
+             * itself, which is harmless.
+             */
+            private fun freshLineIfFar() {
+                typed = 0
+                if (composingText.isEmpty() && spaces !in IME_SPACES / 2..IME_SPACES * 4) spaces = IME_SPACES
+            }
 
             private fun commonPrefixChars(a: String, b: String): Int {
                 var i = 0
@@ -1722,25 +1824,30 @@ class TerminalView @JvmOverloads constructor(
 
             fun resetComposingState() {
                 if (composingText.isNotEmpty()) {
-                    composingText.setLength(0)
+                    // The terminal took what was composed as typed: it stays where the keyboard put it
+                    keepComposed()
                     lineIsBack()
                 }
             }
 
-            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence =
-                bufferText().takeLast(n.coerceAtLeast(0))
+            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
+                val want = n.coerceAtLeast(0)
+                val composed = composingText.toString().takeLast(want)
+                return " ".repeat(minOf(spaces, want - composed.length)) + composed
+            }
 
             override fun getTextAfterCursor(n: Int, flags: Int): CharSequence = ""
 
             override fun getSelectedText(flags: Int): CharSequence? = selectedTerminalText()
 
             override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText {
-                val full = bufferText()
+                // The end of the line only: the spaces grow with what is typed until Enter
+                val shown = getTextBeforeCursor(IME_SPACES * 2 + composingText.length, 0).toString()
                 return ExtractedText().apply {
-                    text = full
-                    startOffset = 0
-                    selectionStart = full.length
-                    selectionEnd = full.length
+                    text = shown
+                    startOffset = cursor() - shown.length
+                    selectionStart = shown.length
+                    selectionEnd = shown.length
                     partialStartOffset = -1
                     partialEndOffset = -1
                 }
@@ -1767,9 +1874,8 @@ class TerminalView @JvmOverloads constructor(
 
             @RequiresApi(Build.VERSION_CODES.S)
             override fun getSurroundingText(beforeLength: Int, afterLength: Int, flags: Int): SurroundingText {
-                val full = bufferText()
-                val before = full.takeLast(beforeLength.coerceAtLeast(0))
-                return SurroundingText(before, before.length, before.length, full.length - before.length)
+                val before = getTextBeforeCursor(beforeLength, 0)
+                return SurroundingText(before, before.length, before.length, cursor() - before.length)
             }
 
             override fun beginBatchEdit(): Boolean {
@@ -1800,8 +1906,8 @@ class TerminalView @JvmOverloads constructor(
 
             private fun reportLine() {
                 val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
-                val pos = IME_LINE.length + composingText.length
-                val compStart = if (composingText.isNotEmpty()) IME_LINE.length else -1
+                val pos = cursor()
+                val compStart = if (composingText.isNotEmpty()) spaces else -1
                 val compEnd = if (composingText.isNotEmpty()) pos else -1
                 imm.updateSelection(this@TerminalView, pos, pos, compStart, compEnd)
             }
@@ -1841,6 +1947,9 @@ class TerminalView @JvmOverloads constructor(
                 clearSelection()
                 val prev = composingText.toString()
                 composingText.setLength(0)
+                // What is committed takes the place of what was composed, the cursor after it
+                spaces += text?.length ?: 0
+                typed += text?.length ?: 0
 
                 if (text.isNullOrEmpty()) {
                     val delCount = prev.codePointCount(0, prev.length)
@@ -1857,14 +1966,16 @@ class TerminalView @JvmOverloads constructor(
                         sendKeySequence(KeyEvent.KEYCODE_DEL)
                     }
                     sendKeySequence(KeyEvent.KEYCODE_ENTER)
+                    freshLineIfFar()
                     lineIsBack()
                     return true
                 }
 
-                // Several lines at once come from the keyboard's clipboard: a paste, which keeps its
-                // lines when the program takes bracketed pastes.
+                // Several lines at once (or control characters) come from the keyboard's clipboard: a
+                // paste, which keeps its lines when the program takes bracketed pastes. Without them it is
+                // flattened to one line and its control characters are removed below.
                 if (text.length > 1 && session?.emulator?.isBracketedPasteMode == true &&
-                    text.any { it == '\n' || it == '\r' }
+                    text.any { it == '\n' || it == '\r' || (it < ' ' && it != '\t') || it.code in 0x7f..0x9f }
                 ) {
                     val delCount = prev.codePointCount(0, prev.length)
                     for (i in 0 until delCount) {
@@ -1897,17 +2008,19 @@ class TerminalView @JvmOverloads constructor(
             }
 
             override fun setComposingRegion(start: Int, end: Int): Boolean {
-                val full = bufferText()
-                if (start < 0 || end <= start || end > full.length) {
-                    composingText.setLength(0)
+                // What leaves the composed part stays on the line, before the cursor, as an editor keeps it
+                if (start < 0 || end <= start || end > cursor()) {
+                    keepComposed()
                 } else {
-                    val clampedStart = start.coerceAtLeast(IME_LINE.length)
+                    val clampedStart = start.coerceAtLeast(spaces)
                     if (end > clampedStart) {
-                        val sub = full.substring(clampedStart, end)
+                        val sub = composingText.substring(clampedStart - spaces, end - spaces)
+                        typed += clampedStart - spaces
+                        spaces = clampedStart
                         composingText.setLength(0)
                         composingText.append(sub)
                     } else {
-                        composingText.setLength(0)
+                        keepComposed()
                     }
                 }
                 lineIsBack()
@@ -1915,25 +2028,34 @@ class TerminalView @JvmOverloads constructor(
             }
 
             override fun finishComposingText(): Boolean {
-                composingText.setLength(0)
+                // What was composed stays where it is: the cursor does not move
+                keepComposed()
                 lineIsBack()
                 return true
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (deleteSelection()) {
-                    composingText.setLength(0) // the line it was composed on is gone
+                    keepComposed() // what the keyboard composed is where it was to the keyboard
                     lineIsBack()
                     return true
                 }
                 val toDelete = if (beforeLength == 0 && afterLength == 0) 1 else beforeLength.coerceAtLeast(0)
+                // Outside what is composed, more than one character at once only as far as the keyboard
+                // typed them; the keyboard's line is shorter by all it deleted all the same
+                val allowedOutside = maxOf(1, typed)
+                var outside = 0
                 for (i in 0 until toDelete) {
                     if (composingText.isNotEmpty()) {
                         val lastLen = Character.charCount(Character.codePointBefore(composingText, composingText.length))
                         composingText.setLength(composingText.length - lastLen)
+                        sendKeySequence(KeyEvent.KEYCODE_DEL)
+                    } else {
+                        if (outside < allowedOutside) sendKeySequence(KeyEvent.KEYCODE_DEL)
+                        outside++
                     }
-                    sendKeySequence(KeyEvent.KEYCODE_DEL)
                 }
+                if (outside > 0) spacesDeleted(outside)
                 lineIsBack()
                 return true
             }
@@ -1943,17 +2065,45 @@ class TerminalView @JvmOverloads constructor(
 
             override fun performEditorAction(actionCode: Int): Boolean {
                 clearSelection()
-                composingText.setLength(0)
+                keepComposed()
                 sendKeySequence(KeyEvent.KEYCODE_ENTER)
+                freshLineIfFar()
                 lineIsBack()
                 return true
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 if (event.action == KeyEvent.ACTION_DOWN) {
-                    if (event.keyCode == KeyEvent.KEYCODE_DEL && composingText.isNotEmpty()) {
-                        val lastLen = Character.charCount(Character.codePointBefore(composingText, composingText.length))
-                        composingText.setLength(composingText.length - lastLen)
+                    val code = event.keyCode
+                    if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                        // Enter as a key is Enter as an action: a new command line
+                        keepComposed()
+                        val handled = onKeyDown(code, event)
+                        freshLineIfFar()
+                        lineIsBack()
+                        return handled
+                    }
+                    // A key that types a character (the digits of some keyboards) moves the keyboard's
+                    // cursor one on, as an editor would; Ctrl and Alt make it a key, not text
+                    val types = code == KeyEvent.KEYCODE_TAB ||
+                        (!event.isCtrlPressed && !event.isAltPressed && event.getUnicodeChar(event.metaState) > 0)
+                    if (types) {
+                        keepComposed()
+                        val handled = onKeyDown(code, event)
+                        spaces++
+                        typed++
+                        lineIsBack()
+                        return handled
+                    }
+                    if (event.keyCode == KeyEvent.KEYCODE_DEL) {
+                        // A keyboard that sends Backspace as a key counts its cursor one back, as an
+                        // editor would move it
+                        if (composingText.isNotEmpty()) {
+                            val lastLen = Character.charCount(Character.codePointBefore(composingText, composingText.length))
+                            composingText.setLength(composingText.length - lastLen)
+                        } else {
+                            spacesDeleted(1)
+                        }
                     }
                     val handled = onKeyDown(event.keyCode, event)
                     if (event.keyCode == KeyEvent.KEYCODE_DEL || event.keyCode == KeyEvent.KEYCODE_FORWARD_DEL) lineIsBack()
@@ -2100,6 +2250,11 @@ class TerminalView @JvmOverloads constructor(
         if (KeyEvent.isModifierKey(keyCode) || isImeLanguageKey(keyCode)) {
             return super.onKeyDown(keyCode, event)
         }
+        // The keys of the system (volume, media, camera...) are not typing: the selection and the
+        // place in the scrollback stay
+        if (event.isSystem) {
+            return super.onKeyDown(keyCode, event)
+        }
         clearSelection()
         scrollOffset = 0
         // A hardware keyboard's Ctrl, Alt and Shift count as the on-screen CTRL and ALT do (#47): they were
@@ -2109,20 +2264,47 @@ class TerminalView @JvmOverloads constructor(
         val alt = isAltPressed || isMetaAlt(event.metaState)
         if (sendKeySequence(keyCode, ctrl, alt, event.isShiftPressed)) {
             if (keyCode != KeyEvent.KEYCODE_DEL) clearImeComposing?.invoke()
+            pendingAccent = 0
             return true
         }
 
         // The character of the key with Shift and AltGr but without Ctrl and Meta, for which Android has
         // none; Ctrl and Alt are then added as the terminal does (Ctrl+C is 0x03)
         val unicode = event.getUnicodeChar(charMetaState(event.metaState))
+        if (unicode != 0 && (unicode and android.view.KeyCharacterMap.COMBINING_ACCENT) != 0) {
+            // A dead key (^ ´ ¨ on many layouts): it goes on the next character (^ then e is ê)
+            val accent = unicode and android.view.KeyCharacterMap.COMBINING_ACCENT_MASK
+            if (pendingAccent != 0) {
+                // Twice the same dead key types it; another one types the first
+                clearImeComposing?.invoke()
+                sendChar(pendingAccent.toChar(), ctrl, alt)
+                pendingAccent = if (accent == pendingAccent) 0 else accent
+            } else {
+                pendingAccent = accent
+            }
+            return true
+        }
         if (unicode > 0) {
             clearImeComposing?.invoke()
+            val accent = pendingAccent
+            pendingAccent = 0
+            if (accent != 0) {
+                val combined = android.view.KeyEvent.getDeadChar(accent, unicode)
+                if (combined != 0) {
+                    sendChar(combined.toChar(), ctrl, alt)
+                    return true
+                }
+                sendChar(accent.toChar(), ctrl, alt)
+            }
             sendChar(unicode.toChar(), ctrl, alt)
             return true
         }
 
         return super.onKeyDown(keyCode, event)
     }
+
+    // The accent of the dead key pressed last, for the character that follows it, or 0
+    private var pendingAccent = 0
 
     override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_UNKNOWN) {
@@ -2185,7 +2367,12 @@ class TerminalView @JvmOverloads constructor(
  * cursor deletes once for a held backspace and then stops (Gboard). With the space there, each repeat
  * is one backspace for the program, and after it the line is the space again.
  */
-private const val IME_LINE = " "
+/**
+ * How many spaces the keyboard sees before its cursor on a fresh line. Many, so that a held backspace
+ * finds something to delete for long (a keyboard that sees nothing before the cursor deletes once and
+ * stops, #32).
+ */
+internal const val IME_SPACES = 256
 
 /**
  * The color behind selected text (which is drawn in black): white on the dark schemes, as it was, and

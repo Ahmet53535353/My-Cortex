@@ -270,7 +270,11 @@ class MainActivity : AppCompatActivity() {
         binding.btnDrawerDesktop.setOnClickListener {
             drawerLayout.closeDrawer(GravityCompat.START)
             if (org.cortex.terminal.desktop.DesktopAddon.installedKind(this) == null) {
-                createNewSession().write("${org.cortex.terminal.desktop.DesktopAddon.installCommand()}\r")
+                // asked first, with about how much it downloads
+                org.cortex.terminal.desktop.DesktopUi.startInstall(this) {
+                    pendingSessionCommand?.let { createNewSession().write("$it\r") }
+                    pendingSessionCommand = null
+                }
             } else {
                 startActivity(Intent(this, org.cortex.terminal.desktop.DesktopActivity::class.java))
             }
@@ -555,28 +559,33 @@ class MainActivity : AppCompatActivity() {
         extraKeysView.applyPalette()
         searchBar.applyPalette()
 
-        // The drawer: the bar's color, rounded on the side that meets the terminal
-        val corner = 24 * density
-        binding.navDrawer.background = GradientDrawable().apply {
-            setColor(p.bar)
-            cornerRadii = floatArrayOf(0f, 0f, corner, corner, corner, corner, 0f, 0f)
-            setStroke(hairline, p.outline)
+        binding.keysDivider.setBackgroundColor(p.outline)
+
+        // The drawer: the bar's color, a hairline on the side that meets the terminal; most of the
+        // screen's width on a phone, at most 360 dp on a larger screen
+        val screenWidth = resources.displayMetrics.widthPixels
+        binding.navDrawer.layoutParams = binding.navDrawer.layoutParams.apply {
+            width = minOf((screenWidth * 0.82f).toInt(), (360 * density).toInt())
         }
+        binding.navDrawer.background = android.graphics.drawable.LayerDrawable(
+            arrayOf(ColorDrawable(p.outline), ColorDrawable(p.bar))
+        ).apply { setLayerInset(1, 0, 0, hairline, 0) }
         binding.drawerTitle.setTextColor(p.text)
         binding.drawerDivider.setBackgroundColor(p.outline)
-        binding.drawerSessionsLabel.setTextColor(p.textFaint)
-        fun roundButton() = Chrome.ripple(
-            Chrome.rounded(p.raised, 22 * density, p.outline, hairline), Chrome.withAlpha(p.accent, 70), 22 * density
-        )
-        layoutUpdateBadge.background = roundButton()
-        btnDrawerSettings.background = roundButton()
+        binding.drawerSessionsLabel.setTextColor(p.textDim)
+        // Icon buttons without a frame: a round ripple under the finger
+        fun iconButton() = Chrome.ripple(ColorDrawable(0), Chrome.withAlpha(p.accent, 60), 20 * density)
+        layoutUpdateBadge.background = iconButton()
+        btnDrawerSettings.background = iconButton()
+        binding.btnDrawerDesktop.background = iconButton()
         binding.btnUpdateCheck.imageTintList = ColorStateList.valueOf(p.accent)
         btnDrawerSettings.imageTintList = ColorStateList.valueOf(p.textDim)
-        btnDrawerKeyboard.background = Chrome.buttonBackground(p, 16 * density, hairline, filled = false)
-        btnDrawerKeyboard.setTextColor(p.text)
-        binding.btnDrawerDesktop.background = roundButton()
         binding.btnDrawerDesktop.imageTintList = ColorStateList.valueOf(p.textDim)
-        btnDrawerNewSession.background = Chrome.buttonBackground(p, 16 * density, hairline, filled = true)
+        // The two buttons at the bottom are pills: the keyboard a tonal one, a new session the accent
+        val pill = 22 * density
+        btnDrawerKeyboard.background = Chrome.ripple(Chrome.rounded(p.raised, pill), Chrome.withAlpha(p.accent, 60), pill)
+        btnDrawerKeyboard.setTextColor(p.text)
+        btnDrawerNewSession.background = Chrome.buttonBackground(p, pill, 0, filled = true)
         btnDrawerNewSession.setTextColor(p.onAccent)
         if (::sessionAdapter.isInitialized) sessionAdapter.notifyDataSetChanged()
 
@@ -609,7 +618,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 android.util.Log.e("MainActivity", "Startup ensureUbuntuSources failed", e)
             }
-            // libc6-dev and its dependencies, for older installations that never had them
+            // libc6-dev and its dependencies, and libatomic1, for older installations that never had them
             try {
                 BootstrapManager.ensureDevPackages(app, root)
             } catch (e: Exception) {
@@ -819,9 +828,18 @@ class MainActivity : AppCompatActivity() {
                 if (sessionManager.sessions.size > 1) {
                     val current = sessionManager.currentSession
                     if (current != null) {
-                        sessionManager.removeSession(current)
-                        sessionAdapter.notifyDataSetChanged()
-                        refreshTabs()
+                        // A session whose program still runs (a build, an editor) is closed only when
+                        // the user says so: Back and the edge swipe are easily done by mistake
+                        if (current.isRunning) {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle(R.string.exit_confirm_title)
+                                .setMessage(R.string.exit_confirm_message)
+                                .setPositiveButton(R.string.yes) { _, _ -> closeCurrentFromBack(current) }
+                                .setNegativeButton(R.string.no, null)
+                                .showInChrome()
+                        } else {
+                            closeCurrentFromBack(current)
+                        }
                         return
                     }
                 }
@@ -839,6 +857,13 @@ class MainActivity : AppCompatActivity() {
                     .showInChrome()
             }
         })
+    }
+
+    private fun closeCurrentFromBack(session: TerminalSession) {
+        sessionManager.removeSession(session)
+        sessionAdapter.notifyDataSetChanged()
+        refreshTabs()
+        CortexService.updateNotification(this)
     }
 
     private fun checkAndRequestStoragePermission() {

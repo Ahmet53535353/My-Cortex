@@ -468,7 +468,10 @@ static int close_range_part(unsigned int first, unsigned int last, void *flags) 
     return close_range_all(first, last, *(int *)flags);
 }
 
+static void memfd_locks_close_range(unsigned int first, unsigned int last); // memfd_locks.c
+
 int close_range(unsigned int first, unsigned int last, int flags) {
+    if (!(flags & CLOSE_RANGE_CLOEXEC) && first <= last) memfd_locks_close_range(first, last);
     // Close-on-exec only (CLOSE_RANGE_CLOEXEC) leaves the translator's files and g_root_fd open
     int rfd = rootfd_get();
     if ((g_kept_fd_count > 0 || rfd >= 0) && !(flags & CLOSE_RANGE_CLOEXEC)) {
